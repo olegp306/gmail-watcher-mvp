@@ -3,12 +3,13 @@ import path from "node:path";
 import readline from "node:readline";
 import { google, gmail_v1 } from "googleapis";
 import type { OAuth2Client } from "google-auth-library";
-import { ParsedEmail } from "./types.js";
+import type { ParsedEmail } from "./types.js";
+import type { Logger } from "./logger.js";
 
 const TOKEN_PATH = path.resolve("data/token.json");
 const CREDENTIALS_PATH = path.resolve("credentials.json");
 
-const SCOPES = ["https://www.googleapis.com/auth/gmail.readonly"];
+const SCOPES = ["https://www.googleapis.com/auth/gmail.modify"];
 
 function getHeader(
   headers: gmail_v1.Schema$MessagePartHeader[] | undefined,
@@ -31,6 +32,36 @@ function stripHtml(html: string): string {
     .trim();
 }
 
+function extractTextFromParts(parts: gmail_v1.Schema$MessagePart[] | undefined): { plain: string; html: string } {
+  let plain = "";
+  let html = "";
+  if (!parts?.length) return { plain, html };
+
+  for (const part of parts) {
+    if (part.mimeType === "text/plain" && part.body?.data) {
+      plain = decodeBase64Url(part.body.data);
+      if (plain.trim()) return { plain, html };
+    }
+  }
+
+  for (const part of parts) {
+    if (part.mimeType === "text/html" && part.body?.data) {
+      html = decodeBase64Url(part.body.data);
+    }
+    if (part.parts?.length) {
+      const nested = extractTextFromParts(part.parts);
+      if (nested.plain.trim()) return { plain: nested.plain, html: nested.html || html };
+      if (nested.html && !html) html = nested.html;
+    }
+  }
+
+  if (!plain.trim() && html) {
+    plain = stripHtml(html);
+  }
+
+  return { plain, html };
+}
+
 function extractText(payload?: gmail_v1.Schema$MessagePart): string {
   if (!payload) return "";
 
@@ -43,16 +74,20 @@ function extractText(payload?: gmail_v1.Schema$MessagePart): string {
   }
 
   if (payload.parts?.length) {
-    for (const part of payload.parts) {
-      const text = extractText(part);
-      if (text.trim()) return text;
-    }
+    const { plain, html } = extractTextFromParts(payload.parts);
+    if (plain.trim()) return plain;
+    if (html) return stripHtml(html);
   }
 
   return "";
 }
 
 async function promptForCode(question: string): Promise<string> {
+  if (!process.stdin.isTTY) {
+    throw new Error(
+      "Gmail token missing and stdin is not a TTY. Complete OAuth once locally or copy data/token.json, then restart.",
+    );
+  }
   const rl = readline.createInterface({
     input: process.stdin,
     output: process.stdout,
@@ -66,7 +101,7 @@ async function promptForCode(question: string): Promise<string> {
   return answer;
 }
 
-export async function getAuthClient(): Promise<OAuth2Client> {
+export async function getAuthClient(logger: Logger): Promise<OAuth2Client> {
   if (!fs.existsSync(CREDENTIALS_PATH)) {
     throw new Error(
       "credentials.json not found. Copy credentials.json.example to credentials.json and paste your Google OAuth credentials.",
@@ -79,6 +114,7 @@ export async function getAuthClient(): Promise<OAuth2Client> {
   const oAuth2Client = new google.auth.OAuth2(client_id, client_secret, redirect_uris[0]);
 
   if (!fs.existsSync(TOKEN_PATH)) {
+    logger.info("No Gmail token found; starting OAuth flow");
     const authUrl = oAuth2Client.generateAuthUrl({
       access_type: "offline",
       scope: SCOPES,
@@ -95,7 +131,7 @@ export async function getAuthClient(): Promise<OAuth2Client> {
     oAuth2Client.setCredentials(tokens);
     fs.mkdirSync(path.dirname(TOKEN_PATH), { recursive: true });
     fs.writeFileSync(TOKEN_PATH, JSON.stringify(tokens, null, 2));
-    console.log(`Saved token to ${TOKEN_PATH}`);
+    logger.info("Saved Gmail token", { path: TOKEN_PATH });
   } else {
     const token = JSON.parse(fs.readFileSync(TOKEN_PATH, "utf-8"));
     oAuth2Client.setCredentials(token);
@@ -104,36 +140,76 @@ export async function getAuthClient(): Promise<OAuth2Client> {
   return oAuth2Client;
 }
 
-export async function listInboxUnreadMessageIds(auth: OAuth2Client): Promise<string[]> {
+export async function listInboxUnreadMessageIds(auth: OAuth2Client, logger: Logger): Promise<string[]> {
   const gmail = google.gmail({ version: "v1", auth });
-  const res = await gmail.users.messages.list({
-    userId: "me",
-    labelIds: ["INBOX"],
-    q: "is:unread newer_than:2d",
-    maxResults: 20,
-  });
+  try {
+    const res = await gmail.users.messages.list({
+      userId: "me",
+      labelIds: ["INBOX"],
+      q: "is:unread newer_than:2d",
+      maxResults: 20,
+    });
 
-  return (res.data.messages ?? []).map((m) => m.id!).filter(Boolean);
+    return (res.data.messages ?? []).map((m) => m.id!).filter(Boolean);
+  } catch (error) {
+    logger.error("listInboxUnreadMessageIds failed", { error: String(error) });
+    throw error;
+  }
 }
 
-export async function getMessage(auth: OAuth2Client, id: string): Promise<ParsedEmail> {
+export async function getMessage(auth: OAuth2Client, id: string, logger: Logger): Promise<ParsedEmail> {
   const gmail = google.gmail({ version: "v1", auth });
-  const res = await gmail.users.messages.get({
-    userId: "me",
-    id,
-    format: "full",
-  });
+  try {
+    const res = await gmail.users.messages.get({
+      userId: "me",
+      id,
+      format: "full",
+    });
 
-  const msg = res.data;
-  const headers = msg.payload?.headers;
+    const msg = res.data;
+    const headers = msg.payload?.headers;
 
-  return {
-    id: msg.id ?? id,
-    threadId: msg.threadId ?? "",
-    from: getHeader(headers, "From"),
-    subject: getHeader(headers, "Subject"),
-    snippet: msg.snippet ?? "",
-    body: extractText(msg.payload),
-    internalDate: Number(msg.internalDate ?? 0),
-  };
+    return {
+      id: msg.id ?? id,
+      threadId: msg.threadId ?? "",
+      from: getHeader(headers, "From"),
+      subject: getHeader(headers, "Subject"),
+      snippet: msg.snippet ?? "",
+      body: extractText(msg.payload),
+      internalDate: Number(msg.internalDate ?? 0),
+    };
+  } catch (error) {
+    logger.error("getMessage failed", { messageId: id, error: String(error) });
+    throw error;
+  }
+}
+
+export async function markAsRead(auth: OAuth2Client, messageId: string, logger: Logger): Promise<void> {
+  const gmail = google.gmail({ version: "v1", auth });
+  try {
+    await gmail.users.messages.modify({
+      userId: "me",
+      id: messageId,
+      requestBody: { removeLabelIds: ["UNREAD"] },
+    });
+    logger.info("Marked message as read", { messageId });
+  } catch (error) {
+    logger.error("markAsRead failed", { messageId, error: String(error) });
+    throw error;
+  }
+}
+
+export async function archiveMessage(auth: OAuth2Client, messageId: string, logger: Logger): Promise<void> {
+  const gmail = google.gmail({ version: "v1", auth });
+  try {
+    await gmail.users.messages.modify({
+      userId: "me",
+      id: messageId,
+      requestBody: { removeLabelIds: ["INBOX"] },
+    });
+    logger.info("Archived message", { messageId });
+  } catch (error) {
+    logger.error("archiveMessage failed", { messageId, error: String(error) });
+    throw error;
+  }
 }

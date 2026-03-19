@@ -5,6 +5,7 @@ dist/
 .env
 credentials.json
 data/token.json
+data/state.json
 
 # Logs
 *.log
