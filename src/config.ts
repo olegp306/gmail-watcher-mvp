@@ -21,6 +21,12 @@ export type AppConfig = {
   summaryMaxEmails: number;
   appTimeZone: string;
   stateRecentImportantCap: number;
+  /** Max conversation turns included in reply context (4–12). */
+  replyContextMaxTurns: number;
+  /** Max characters per message body in context / Telegram output. */
+  historyBodyMaxChars: number;
+  /** Default list size for /read_last and similar. */
+  telegramListDefaultLimit: number;
 };
 
 function requireEnv(name: string, condition: boolean, message: string): void {
@@ -72,6 +78,10 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
   const summaryMaxEmails = Math.max(1, Math.min(50, Number(env.SUMMARY_MAX_EMAILS ?? 20) || 20));
   const stateRecentImportantCap = Math.max(10, Math.min(200, Number(env.STATE_RECENT_IMPORTANT_CAP ?? 50) || 50));
 
+  const replyContextMaxTurns = Math.max(4, Math.min(12, Number(env.REPLY_CONTEXT_MAX_TURNS ?? 6) || 6));
+  const historyBodyMaxChars = Math.max(200, Math.min(4000, Number(env.HISTORY_BODY_MAX_CHARS ?? 800) || 800));
+  const telegramListDefaultLimit = Math.max(1, Math.min(20, Number(env.TELEGRAM_LIST_DEFAULT_LIMIT ?? 5) || 5));
+
   return {
     notifyMode,
     telegramBotToken,
@@ -90,6 +100,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     summaryMaxEmails,
     appTimeZone: env.APP_TIMEZONE?.trim() || "",
     stateRecentImportantCap,
+    replyContextMaxTurns,
+    historyBodyMaxChars,
+    telegramListDefaultLimit,
   };
 }
 
@@ -104,6 +117,9 @@ export function configSummaryForLog(cfg: AppConfig): Record<string, unknown> {
     keywordCount: cfg.keywords.length,
     importantCategories: cfg.importantCategories,
     summaryMaxEmails: cfg.summaryMaxEmails,
+    replyContextMaxTurns: cfg.replyContextMaxTurns,
+    historyBodyMaxChars: cfg.historyBodyMaxChars,
+    telegramListDefaultLimit: cfg.telegramListDefaultLimit,
     telegramConfigured: Boolean(cfg.telegramBotToken && cfg.telegramChatId),
     openclawConfigured: Boolean(cfg.openclawNotifyTarget),
   };

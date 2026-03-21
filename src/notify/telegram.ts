@@ -33,9 +33,10 @@ export async function sendTelegramText(
   text: string,
   replyMarkup?: Record<string, unknown>,
 ): Promise<number> {
+  const safe = text.length > 4096 ? `${text.slice(0, 4080)}…` : text;
   const payload: Record<string, unknown> = {
     chat_id: cfg.telegramChatId,
-    text,
+    text: safe,
     disable_web_page_preview: true,
   };
   if (replyMarkup) {
@@ -58,6 +59,21 @@ function inlineKeyboardForMessage(messageId: string) {
         { text: "Mark read", callback_data: encodeCallbackPayload("m", messageId) },
       ],
       [{ text: "Refresh summary", callback_data: encodeCallbackPayload("f", messageId) }],
+    ],
+  };
+}
+
+export function inlineKeyboardContextReply(messageId: string) {
+  return {
+    inline_keyboard: [
+      [
+        { text: "Regenerate", callback_data: encodeCallbackPayload("rg", messageId) },
+        { text: "More context", callback_data: encodeCallbackPayload("x", messageId) },
+      ],
+      [
+        { text: "Mark read", callback_data: encodeCallbackPayload("m", messageId) },
+        { text: "Archive", callback_data: encodeCallbackPayload("a", messageId) },
+      ],
     ],
   };
 }

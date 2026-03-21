@@ -10,7 +10,8 @@ import {
   sendTelegramText,
 } from "../notify/telegram.js";
 import { findSnapshotByMessageId, updateSnapshotClassification } from "../state.js";
-import { handleBotCommand } from "./commands.js";
+import { sendContextualReplyForMessage, sendExpandedContextPreview } from "./contextActions.js";
+import { routeTelegramMessage } from "./router.js";
 import type { AppState } from "../types.js";
 import { decodeCallbackPayload } from "../utils.js";
 import type { TelegramUpdate } from "../notify/telegram.js";
@@ -81,6 +82,16 @@ export async function handleCallbackQuery(update: TelegramUpdate, ctx: CallbackC
         await answerCallbackQuery(ctx.cfg, ctx.logger, q.id, "Refreshed");
         return;
       }
+      case "rg": {
+        await sendContextualReplyForMessage(ctx, messageId);
+        await answerCallbackQuery(ctx.cfg, ctx.logger, q.id, "Regenerated");
+        return;
+      }
+      case "x": {
+        await sendExpandedContextPreview(ctx, messageId);
+        await answerCallbackQuery(ctx.cfg, ctx.logger, q.id, "More context");
+        return;
+      }
       default:
         await answerCallbackQuery(ctx.cfg, ctx.logger, q.id, "Unknown action");
     }
@@ -96,14 +107,5 @@ export async function handleBotMessage(update: TelegramUpdate, ctx: CallbackCont
   if (!chatMatches(ctx.cfg, msg.chat.id)) return;
 
   const text = msg.text.trim();
-  if (!text.startsWith("/")) return;
-
-  const out = handleBotCommand(text, {
-    cfg: ctx.cfg,
-    state: ctx.state,
-    watcherRunning: ctx.watcherRunning,
-  });
-  if (out) {
-    await sendTelegramText(ctx.cfg, ctx.logger, out);
-  }
+  await routeTelegramMessage(text, ctx);
 }

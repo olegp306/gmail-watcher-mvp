@@ -1,7 +1,14 @@
 import type { AppConfig } from "./config.js";
-import type { ClassificationCategory, LlmClassificationJson, ParsedEmail } from "./types.js";
+import type {
+  ClassificationCategory,
+  ContextualReplyJson,
+  LlmClassificationJson,
+  ParsedEmail,
+  ReplyContext,
+} from "./types.js";
 import type { Logger } from "./logger.js";
 import { maskSecret } from "./logger.js";
+import { truncateText } from "./utils.js";
 
 const VALID_CATEGORIES: ClassificationCategory[] = [
   "invoice",
@@ -146,6 +153,118 @@ export async function callLlmJson(
     return validated;
   } catch (error) {
     logger.warn("LLM request failed", { error: String(error) });
+    return null;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+function validateContextualReplyJson(obj: unknown): ContextualReplyJson | null {
+  if (!obj || typeof obj !== "object") return null;
+  const r = obj as Record<string, unknown>;
+  if (typeof r.draftReply !== "string") return null;
+  if (typeof r.tone !== "string") return null;
+  if (typeof r.reasoningSummary !== "string") return null;
+  if (typeof r.needsHumanReview !== "boolean") return null;
+  return {
+    draftReply: r.draftReply,
+    tone: r.tone,
+    reasoningSummary: r.reasoningSummary,
+    needsHumanReview: r.needsHumanReview,
+  };
+}
+
+export async function generateContextualReply(
+  cfg: AppConfig,
+  logger: Logger,
+  context: ReplyContext,
+): Promise<ContextualReplyJson | null> {
+  if (!cfg.llmEnabled || !cfg.llmBaseUrl || !cfg.llmApiKey || !cfg.llmModel) {
+    return null;
+  }
+
+  const target = context.targetMessage;
+  const targetBody = truncateText(target.bodyText || target.snippet, 4000);
+  const targetBlock = `From: ${target.from}\nSubject: ${target.subject}\nDate: ${new Date(target.internalDate).toISOString()}\nBody:\n${targetBody}`;
+
+  const historyBlock = context.recentMessages
+    .map(
+      (t, i) =>
+        `${i + 1}. [${t.direction}] ${t.date}\nSubject: ${t.subject}\nFrom line: ${t.from}\n${t.bodyText}`,
+    )
+    .join("\n\n---\n\n");
+
+  const userPrompt = `You draft email replies. Output a single JSON object only. No markdown, no code fences, no extra keys.
+
+Rules:
+- Rely on the recent communication history and the target message. Do not invent facts, dates, amounts, or commitments.
+- Keep the reply concise, natural, and appropriate for email.
+- If context is insufficient, state that in reasoningSummary and use a cautious draft that asks for missing details or acknowledges without promising action.
+- Preserve continuity with prior messages when possible.
+- Prefer professional neutral tone unless prior messages clearly use another tone.
+
+Contact focus: ${context.contact}
+${context.condensedSummary ? `Note: ${context.condensedSummary}` : ""}
+
+Target message to reply to:
+${targetBlock}
+
+Recent conversation (oldest to newest):
+${historyBlock.slice(0, 12000)}
+
+Return JSON with keys: draftReply (string), tone (string), reasoningSummary (string), needsHumanReview (boolean).`;
+
+  const url = `${cfg.llmBaseUrl}/v1/chat/completions`;
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), cfg.llmTimeoutMs);
+
+  try {
+    logger.debug("LLM contextual reply request", { url, model: cfg.llmModel, key: maskSecret(cfg.llmApiKey) });
+    const res = await fetch(url, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${cfg.llmApiKey}`,
+      },
+      body: JSON.stringify({
+        model: cfg.llmModel,
+        temperature: 0.35,
+        messages: [
+          {
+            role: "system",
+            content:
+              "You output strict JSON only for email reply drafting. Never wrap in markdown. Never add commentary outside JSON.",
+          },
+          { role: "user", content: userPrompt },
+        ],
+      }),
+      signal: controller.signal,
+    });
+
+    if (!res.ok) {
+      const text = await res.text();
+      logger.warn("LLM contextual reply HTTP error", { status: res.status, bodyPreview: text.slice(0, 200) });
+      return null;
+    }
+
+    const data = (await res.json()) as {
+      choices?: Array<{ message?: { content?: string } }>;
+    };
+    const content = data.choices?.[0]?.message?.content;
+    if (typeof content !== "string") {
+      logger.warn("LLM contextual reply missing content");
+      return null;
+    }
+
+    const parsed = parseJsonObject(content);
+    const validated = validateContextualReplyJson(parsed);
+    if (!validated) {
+      logger.warn("LLM contextual reply JSON validation failed", { preview: content.slice(0, 200) });
+      return null;
+    }
+    return validated;
+  } catch (error) {
+    logger.warn("LLM contextual reply failed", { error: String(error) });
     return null;
   } finally {
     clearTimeout(timeout);
