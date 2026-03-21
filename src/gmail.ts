@@ -3,8 +3,9 @@ import path from "node:path";
 import readline from "node:readline";
 import { google, gmail_v1 } from "googleapis";
 import type { OAuth2Client } from "google-auth-library";
-import type { ParsedEmail } from "./types.js";
+import type { NormalizedEmail, ParsedEmail } from "./types.js";
 import type { Logger } from "./logger.js";
+import { extractEmailsFromHeader } from "./utils.js";
 
 const TOKEN_PATH = path.resolve("data/token.json");
 const CREDENTIALS_PATH = path.resolve("credentials.json");
@@ -82,6 +83,47 @@ function extractText(payload?: gmail_v1.Schema$MessagePart): string {
   return "";
 }
 
+function normalizeGmailMessage(msg: gmail_v1.Schema$Message): NormalizedEmail {
+  const headers = msg.payload?.headers;
+  const labelIds = (msg.labelIds ?? []) as string[];
+  const from = getHeader(headers, "From");
+  const toRaw = getHeader(headers, "To");
+  const ccRaw = getHeader(headers, "Cc");
+  const toEmails = extractEmailsFromHeader(toRaw);
+  const ccEmails = extractEmailsFromHeader(ccRaw);
+  return {
+    id: msg.id ?? "",
+    threadId: msg.threadId ?? "",
+    from,
+    to: toEmails,
+    cc: ccEmails.length ? ccEmails : undefined,
+    subject: getHeader(headers, "Subject"),
+    snippet: msg.snippet ?? "",
+    bodyText: extractText(msg.payload),
+    internalDate: Number(msg.internalDate ?? 0),
+    isUnread: labelIds.includes("UNREAD"),
+    labels: labelIds,
+  };
+}
+
+function normalizedToParsed(n: NormalizedEmail): ParsedEmail {
+  return {
+    id: n.id,
+    threadId: n.threadId,
+    from: n.from,
+    subject: n.subject,
+    snippet: n.snippet,
+    body: n.bodyText,
+    internalDate: n.internalDate,
+  };
+}
+
+export type ListRecentOptions = {
+  unreadOnly?: boolean;
+  /** Extra Gmail search terms (combined with inbox/unread filters). */
+  q?: string;
+};
+
 async function promptForCode(question: string): Promise<string> {
   if (!process.stdin.isTTY) {
     throw new Error(
@@ -140,6 +182,137 @@ export async function getAuthClient(logger: Logger): Promise<OAuth2Client> {
   return oAuth2Client;
 }
 
+export async function getProfileEmail(auth: OAuth2Client, logger: Logger): Promise<string> {
+  const gmail = google.gmail({ version: "v1", auth });
+  try {
+    const res = await gmail.users.getProfile({ userId: "me" });
+    const addr = res.data.emailAddress?.toLowerCase().trim();
+    return addr ?? "";
+  } catch (error) {
+    logger.error("getProfileEmail failed", { error: String(error) });
+    throw error;
+  }
+}
+
+export async function getMessageDetails(auth: OAuth2Client, messageId: string, logger: Logger): Promise<NormalizedEmail> {
+  const gmail = google.gmail({ version: "v1", auth });
+  try {
+    const res = await gmail.users.messages.get({
+      userId: "me",
+      id: messageId,
+      format: "full",
+    });
+    return normalizeGmailMessage(res.data);
+  } catch (error) {
+    logger.error("getMessageDetails failed", { messageId, error: String(error) });
+    throw error;
+  }
+}
+
+export async function listRecentMessages(
+  auth: OAuth2Client,
+  logger: Logger,
+  limit: number,
+  options?: ListRecentOptions,
+): Promise<NormalizedEmail[]> {
+  const gmail = google.gmail({ version: "v1", auth });
+  const maxResults = Math.min(Math.max(1, limit), 50);
+  let q = options?.q?.trim() ?? "";
+  if (options?.unreadOnly) {
+    q = q ? `${q} is:unread` : "is:unread in:inbox";
+  } else if (!q) {
+    q = "in:inbox";
+  }
+  try {
+    const res = await gmail.users.messages.list({
+      userId: "me",
+      maxResults,
+      q,
+    });
+    const ids = (res.data.messages ?? []).map((m) => m.id!).filter(Boolean);
+    const out: NormalizedEmail[] = [];
+    for (const id of ids) {
+      out.push(await getMessageDetails(auth, id, logger));
+    }
+    return out;
+  } catch (error) {
+    logger.error("listRecentMessages failed", { error: String(error) });
+    throw error;
+  }
+}
+
+export async function searchMessages(
+  auth: OAuth2Client,
+  logger: Logger,
+  query: string,
+  limit: number,
+): Promise<NormalizedEmail[]> {
+  const q = query.trim();
+  if (!q) return [];
+  return listRecentMessages(auth, logger, limit, { q });
+}
+
+export async function getThreadMessages(
+  auth: OAuth2Client,
+  logger: Logger,
+  threadId: string,
+  limit?: number,
+): Promise<NormalizedEmail[]> {
+  const gmail = google.gmail({ version: "v1", auth });
+  const cap = Math.min(limit ?? 30, 50);
+  try {
+    const res = await gmail.users.threads.get({
+      userId: "me",
+      id: threadId,
+      format: "full",
+    });
+    const messages = res.data.messages ?? [];
+    const sorted = [...messages].sort((a, b) => Number(a.internalDate) - Number(b.internalDate));
+    const slice = sorted.slice(-cap);
+    const out: NormalizedEmail[] = [];
+    for (const m of slice) {
+      if (!m.id) continue;
+      out.push(await getMessageDetails(auth, m.id, logger));
+    }
+    return out;
+  } catch (error) {
+    logger.error("getThreadMessages failed", { threadId, error: String(error) });
+    throw error;
+  }
+}
+
+export async function getConversationHistoryByContact(
+  auth: OAuth2Client,
+  logger: Logger,
+  contact: string,
+  limit: number,
+): Promise<NormalizedEmail[]> {
+  const gmail = google.gmail({ version: "v1", auth });
+  const raw = contact.trim().replace(/["']/g, "");
+  if (!raw.includes("@")) {
+    return [];
+  }
+  const maxResults = Math.min(Math.max(1, limit), 50);
+  const q = `(from:${raw} OR to:${raw}) (in:inbox OR in:sent) newer_than:365d`;
+  try {
+    const res = await gmail.users.messages.list({
+      userId: "me",
+      q,
+      maxResults,
+    });
+    const ids = (res.data.messages ?? []).map((m) => m.id!).filter(Boolean);
+    const details: NormalizedEmail[] = [];
+    for (const id of ids) {
+      details.push(await getMessageDetails(auth, id, logger));
+    }
+    details.sort((a, b) => a.internalDate - b.internalDate);
+    return details.slice(-maxResults);
+  } catch (error) {
+    logger.error("getConversationHistoryByContact failed", { contact: raw, error: String(error) });
+    throw error;
+  }
+}
+
 export async function listInboxUnreadMessageIds(auth: OAuth2Client, logger: Logger): Promise<string[]> {
   const gmail = google.gmail({ version: "v1", auth });
   try {
@@ -158,30 +331,8 @@ export async function listInboxUnreadMessageIds(auth: OAuth2Client, logger: Logg
 }
 
 export async function getMessage(auth: OAuth2Client, id: string, logger: Logger): Promise<ParsedEmail> {
-  const gmail = google.gmail({ version: "v1", auth });
-  try {
-    const res = await gmail.users.messages.get({
-      userId: "me",
-      id,
-      format: "full",
-    });
-
-    const msg = res.data;
-    const headers = msg.payload?.headers;
-
-    return {
-      id: msg.id ?? id,
-      threadId: msg.threadId ?? "",
-      from: getHeader(headers, "From"),
-      subject: getHeader(headers, "Subject"),
-      snippet: msg.snippet ?? "",
-      body: extractText(msg.payload),
-      internalDate: Number(msg.internalDate ?? 0),
-    };
-  } catch (error) {
-    logger.error("getMessage failed", { messageId: id, error: String(error) });
-    throw error;
-  }
+  const n = await getMessageDetails(auth, id, logger);
+  return normalizedToParsed(n);
 }
 
 export async function markAsRead(auth: OAuth2Client, messageId: string, logger: Logger): Promise<void> {

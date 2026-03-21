@@ -9,7 +9,7 @@ TypeScript service that polls Gmail, classifies messages with **heuristics + opt
 - Optional OpenAI-compatible LLM for summary, importance, category, and draft reply (JSON-only responses)
 - Hybrid merge: bulk/system/newsletter emails prefer heuristics; LLM refines normal mail
 - Telegram: rich notifications + **inline buttons** (reply preview, ignore, archive, mark read, refresh summary)
-- Telegram **commands**: `/help`, `/summary_today`, `/last_email`, `/reply_last`, `/important_today`, `/status`
+- Telegram **commands**: watcher (`/help`, `/summary_today`, `/last_email`, …) plus **inbox assistant** (`/read_last`, `/from`, `/thread`, `/search`, `/reply_last_context`, `/reply_from`, and free-text intents)
 - Gmail actions: mark read, archive (requires `gmail.modify` scope)
 - Structured logging with levels; health fields for `/status`
 - Graceful shutdown on `SIGINT` / `SIGTERM` (systemd-friendly)
@@ -59,6 +59,9 @@ First run without `data/token.json` opens the Google consent URL. Complete OAuth
 | `LLM_MODEL` | Model name |
 | `LLM_TIMEOUT_MS` | Request timeout (ms, min 1000) |
 | `LOG_LEVEL` | `debug` \| `info` \| `warn` \| `error` |
+| `REPLY_CONTEXT_MAX_TURNS` | Turns in reply context (4–12, default 6) |
+| `HISTORY_BODY_MAX_CHARS` | Truncate body text in history/context (200–4000) |
+| `TELEGRAM_LIST_DEFAULT_LIMIT` | Default list size for `/read_last` (1–20) |
 
 ### Example `.env`
 
@@ -74,6 +77,9 @@ LLM_MODEL=gpt-4o-mini
 LOG_LEVEL=info
 IMPORTANT_CATEGORIES=invoice,legal,hr,interview
 APP_TIMEZONE=Europe/Berlin
+REPLY_CONTEXT_MAX_TURNS=6
+HISTORY_BODY_MAX_CHARS=800
+TELEGRAM_LIST_DEFAULT_LIMIT=5
 ```
 
 ## Gmail OAuth
@@ -100,16 +106,41 @@ APP_TIMEZONE=Europe/Berlin
 
 Callback payloads are `action:messageId` (compact). Malformed callbacks are ignored and logged.
 
-### Commands
+### Commands (watcher)
 
 | Command | Description |
 |---------|-------------|
-| `/help` | Lists commands |
+| `/help` | Lists commands (watcher + inbox assistant) |
 | `/summary_today` | Short summaries of important mail for today |
 | `/last_email` | Last important email snapshot |
-| `/reply_last` | Draft for last important email |
+| `/reply_last` | Heuristic draft for last important email |
 | `/important_today` | List important emails today |
 | `/status` | Watcher health, poll times, LLM on/off, notify mode |
+
+### Inbox assistant (read + search + contextual reply)
+
+Slash commands:
+
+| Command | Example |
+|---------|---------|
+| `/read_last` | `/read_last 5` — recent inbox messages (default count from `TELEGRAM_LIST_DEFAULT_LIMIT`); `/read_last 5 unread` |
+| `/from` | `/from alice@example.com 3` — messages involving that address |
+| `/thread` | `/thread recruiter@company.com` — full thread (latest match) |
+| `/search` | `/search invoice` — Gmail search query |
+| `/reply_last_context` | AI draft using **thread history + contact history** (needs `LLM_ENABLED=true` for full draft) |
+| `/reply_from` | `/reply_from alice@example.com` — latest message with that contact, then contextual draft |
+
+You can also send **plain English** (e.g. “read my last 5 emails”, “show 3 unread”, “search invoice”, “reply from bob@x.com”). If parsing fails, the bot sends short examples.
+
+**Contextual reply** loads the target message, prefers messages in the same **thread**, then fills gaps with **inbox + sent** messages involving the same contact. The LLM returns JSON: `draftReply`, `tone`, `reasoningSummary`, `needsHumanReview`. If the LLM is off or fails, you still see the history preview and a clear note.
+
+### Inline buttons (contextual reply preview)
+
+| Button | Behavior |
+|--------|----------|
+| Regenerate | Regenerates contextual draft (same `messageId`) |
+| More context | Deeper/wider history preview (no automatic LLM regeneration) |
+| Mark read / Archive | Same as for important notifications |
 
 Only updates from `TELEGRAM_CHAT_ID` are handled.
 
@@ -177,12 +208,13 @@ sudo systemctl status gmail-watcher
 
 - `src/config.ts` — env loading and validation
 - `src/logger.ts` — log levels
-- `src/gmail.ts` — OAuth, list/read, archive, mark read
+- `src/gmail.ts` — OAuth, normalized messages, search, threads, contact history, archive/mark read
+- `src/context/history.ts` — reply context (thread-first, then inbox+sent by contact)
 - `src/classify.ts` — heuristics + LLM hybrid
-- `src/llm.ts` — OpenAI-compatible client
+- `src/llm.ts` — classification + contextual reply JSON
 - `src/state.ts` — persisted state
 - `src/notify/` — Telegram, formatting, OpenClaw
-- `src/bot/` — Telegram polling, commands, callbacks
+- `src/bot/` — polling, router, intents, commands, callbacks, context actions
 - `src/actions/` — Gmail actions (+ draft types for later)
 
 ## Testing the full flow
@@ -192,3 +224,4 @@ sudo systemctl status gmail-watcher
 3. Confirm Telegram message + buttons; try **Mark read** / **Archive**.
 4. Enable `LLM_ENABLED=true` and verify summaries change vs heuristic-only.
 5. Run `/status` and `/last_email` after an important message is detected.
+6. Try `/read_last 5`, `/from your@address 3`, `/reply_last_context` (with `LLM_ENABLED=true`).

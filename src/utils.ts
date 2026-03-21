@@ -26,6 +26,28 @@ export function isTodayInTz(internalDateMs: number, tz: string): boolean {
   return isSameCalendarDayInTz(internalDateMs, Date.now(), tz);
 }
 
+export function extractEmailsFromHeader(header: string | undefined): string[] {
+  if (!header) return [];
+  const re = /[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}/gi;
+  const set = new Set<string>();
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(header)) !== null) {
+    set.add(m[0].toLowerCase());
+  }
+  return [...set];
+}
+
+export function extractPrimaryEmail(header: string | undefined): string | null {
+  const emails = extractEmailsFromHeader(header);
+  return emails[0] ?? null;
+}
+
+export function truncateText(text: string, maxLen: number): string {
+  const t = text.replace(/\s+/g, " ").trim();
+  if (t.length <= maxLen) return t;
+  return `${t.slice(0, maxLen)}…`;
+}
+
 export function encodeCallbackPayload(action: string, messageId: string): string {
   return `${action}:${messageId}`;
 }

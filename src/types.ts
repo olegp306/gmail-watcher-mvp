@@ -8,6 +8,52 @@ export type ParsedEmail = {
   internalDate: number;
 };
 
+/** Full Gmail message shape used for inbox assistant features. */
+export type NormalizedEmail = {
+  id: string;
+  threadId: string;
+  from: string;
+  to: string[];
+  cc?: string[];
+  subject: string;
+  snippet: string;
+  bodyText: string;
+  internalDate: number;
+  isUnread: boolean;
+  labels: string[];
+};
+
+export type ReplyContextTurn = {
+  direction: "incoming" | "outgoing";
+  from: string;
+  date: string;
+  subject: string;
+  bodyText: string;
+};
+
+export type ReplyContext = {
+  targetMessage: NormalizedEmail;
+  contact: string;
+  recentMessages: ReplyContextTurn[];
+  condensedSummary?: string;
+};
+
+export type ContextualReplyJson = {
+  draftReply: string;
+  tone: string;
+  reasoningSummary: string;
+  needsHumanReview: boolean;
+};
+
+export type BotIntent =
+  | { type: "read_recent"; limit: number; unreadOnly?: boolean }
+  | { type: "read_from_sender"; contact: string; limit: number }
+  | { type: "show_thread"; contactOrQuery: string }
+  | { type: "search_mail"; query: string; limit: number }
+  | { type: "reply_last_with_context" }
+  | { type: "reply_from_sender_with_context"; contact: string }
+  | { type: "important_today" };
+
 export type ClassificationCategory =
   | "invoice"
   | "legal"
